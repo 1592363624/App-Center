@@ -1,0 +1,226 @@
+name: Auto Assign Reviewers And Issues Across Repos
+
+# Account-wide reviewer and issue assignment.
+# A single scheduled workflow scans every repository, requests a review for
+# pull requests without reviewers, and assigns issues without assignees.
+#
+# Required configuration (this repository -> Settings -> Secrets and variables -> Actions):
+#   Secret:
+#     CROSS_REPO_TOKEN   - Personal access token with access to all repositories.
+#                          Classic: scope "repo". Fine-grained: "All repositories",
+#                          permissions "Metadata: read", "Pull requests: read and write",
+#                          "Issues: read and write".
+#   Variables (optional):
+#     REVIEWERS          - Comma separated usernames, e.g. "alice,bob".
+#                          Defaults to the token owner when empty.
+#     REVIEW_TEAM        - Organization team slug, e.g. "core-team". Optional.
+#     ISSUE_ASSIGNEES    - Comma separated usernames for issue assignment.
+#                          Falls back to REVIEWERS, then the token owner.
+#     ASSIGN_ISSUES      - true | false. Default: true
+#     REPO_AFFILIATION   - owner | owner,collaborator,organization_member
+#                          Default: owner
+#     SKIP_FORKS         - true | false. Default: true
+#     DRY_RUN            - true | false. Default: false (log only when true)
+#
+# Schedule interval can be adjusted below (GitHub minimum is 5 minutes).
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auto-assign-reviewer-across-repos
+  cancel-in-progress: false
+
+jobs:
+  scan-and-assign:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Scan Repositories And Assign Reviewers And Issues
+        uses: actions/github-script@v7
+        env:
+          CROSS_REPO_TOKEN: ${{ secrets.CROSS_REPO_TOKEN }}
+          REVIEWERS: ${{ vars.REVIEWERS }}
+          REVIEW_TEAM: ${{ vars.REVIEW_TEAM }}
+          ISSUE_ASSIGNEES: ${{ vars.ISSUE_ASSIGNEES }}
+          ASSIGN_ISSUES: ${{ vars.ASSIGN_ISSUES }}
+          REPO_AFFILIATION: ${{ vars.REPO_AFFILIATION }}
+          SKIP_FORKS: ${{ vars.SKIP_FORKS }}
+          DRY_RUN: ${{ vars.DRY_RUN }}
+        with:
+          github-token: ${{ secrets.CROSS_REPO_TOKEN }}
+          script: |
+            if (!process.env.CROSS_REPO_TOKEN) {
+              core.setFailed('Missing secret CROSS_REPO_TOKEN.');
+              return;
+            }
+
+            const dryRun = (process.env.DRY_RUN || 'false').toLowerCase() === 'true';
+            const skipForks = (process.env.SKIP_FORKS || 'true').toLowerCase() !== 'false';
+            const assignIssues = (process.env.ASSIGN_ISSUES || 'true').toLowerCase() !== 'false';
+            const affiliation = (process.env.REPO_AFFILIATION || 'owner').trim();
+
+            const me = (await github.rest.users.getAuthenticated()).data.login;
+            const teamSlug = (process.env.REVIEW_TEAM || '').trim();
+
+            // Reviewer list: configured variable first, token owner as fallback
+            const configured = (process.env.REVIEWERS || '').trim();
+            const reviewers = (configured || me)
+              .split(',')
+              .map((name) => name.trim())
+              .filter(Boolean);
+
+            // Issue assignee list: ISSUE_ASSIGNEES -> REVIEWERS -> token owner
+            const configuredIssueAssignees = (process.env.ISSUE_ASSIGNEES || '').trim();
+            const issueAssignees = (configuredIssueAssignees || configured || me)
+              .split(',')
+              .map((name) => name.trim())
+              .filter(Boolean);
+
+            const repos = await github.paginate(github.rest.repos.listForAuthenticatedUser, {
+              affiliation,
+              per_page: 100
+            });
+
+            core.info(`Scanning ${repos.length} repositories (affiliation: ${affiliation}).`);
+
+            let scannedPrs = 0;
+            let requestedCount = 0;
+            let scannedIssues = 0;
+            let assignedIssueCount = 0;
+
+            for (const repo of repos) {
+              if (repo.archived || repo.disabled) continue;
+              if (skipForks && repo.fork) continue;
+
+              const pulls = await github.paginate(github.rest.pulls.list, {
+                owner: repo.owner.login,
+                repo: repo.name,
+                state: 'open',
+                per_page: 100
+              });
+
+              for (const pr of pulls) {
+                scannedPrs += 1;
+
+                if (pr.draft) continue;
+                if (pr.user.type === 'Bot') continue;
+
+                // A review request already exists; do not send a duplicate
+                if (pr.requested_reviewers.length > 0 || pr.requested_teams.length > 0) continue;
+
+                // GitHub rejects a review request when the PR author is included
+                const eligible = reviewers.filter(
+                  (name) => name.toLowerCase() !== pr.user.login.toLowerCase()
+                );
+
+                if (eligible.length === 0 && !teamSlug) continue;
+
+                // Skip PRs that already received a formal review to avoid re-request loops
+                const reviews = await github.paginate(github.rest.pulls.listReviews, {
+                  owner: repo.owner.login,
+                  repo: repo.name,
+                  pull_number: pr.number,
+                  per_page: 100
+                });
+
+                if (reviews.some((review) => ['APPROVED', 'CHANGES_REQUESTED'].includes(review.state))) {
+                  continue;
+                }
+
+                const params = {
+                  owner: repo.owner.login,
+                  repo: repo.name,
+                  pull_number: pr.number
+                };
+
+                if (eligible.length > 0) {
+                  params.reviewers = eligible;
+                }
+
+                if (teamSlug) {
+                  params.team_reviewers = [teamSlug];
+                }
+
+                if (dryRun) {
+                  core.info(`[DRY RUN] Would request review on ${repo.full_name}#${pr.number}`);
+                  continue;
+                }
+
+                try {
+                  await github.rest.pulls.requestReviewers(params);
+                  requestedCount += 1;
+                  core.info(
+                    `Requested review on ${repo.full_name}#${pr.number} from ` +
+                    [...eligible, teamSlug ? `team:${teamSlug}` : ''].filter(Boolean).join(', ')
+                  );
+                } catch (error) {
+                  // 422: reviewer is not a collaborator or already requested; 403: no write access
+                  if (error.status === 422 || error.status === 403) {
+                    core.warning(`Skipped ${repo.full_name}#${pr.number}: ${error.message}`);
+                  } else {
+                    throw error;
+                  }
+                }
+              }
+
+              // Assign open issues that have no assignee yet
+              if (assignIssues) {
+                const issues = await github.paginate(github.rest.issues.listForRepo, {
+                  owner: repo.owner.login,
+                  repo: repo.name,
+                  state: 'open',
+                  per_page: 100
+                });
+
+                for (const issue of issues) {
+                  // The issues API also returns pull requests
+                  if (issue.pull_request) continue;
+
+                  scannedIssues += 1;
+
+                  if (issue.user.type === 'Bot') continue;
+                  if (issue.assignees.length > 0) continue;
+
+                  // GitHub rejects an assignment when the issue author is included
+                  const eligible = issueAssignees.filter(
+                    (name) => name.toLowerCase() !== issue.user.login.toLowerCase()
+                  );
+
+                  if (eligible.length === 0) continue;
+
+                  if (dryRun) {
+                    core.info(`[DRY RUN] Would assign ${repo.full_name}#${issue.number} to ${eligible.join(', ')}`);
+                    continue;
+                  }
+
+                  try {
+                    await github.rest.issues.addAssignees({
+                      owner: repo.owner.login,
+                      repo: repo.name,
+                      issue_number: issue.number,
+                      assignees: eligible
+                    });
+                    assignedIssueCount += 1;
+                    core.info(`Assigned ${repo.full_name}#${issue.number} to ${eligible.join(', ')}`);
+                  } catch (error) {
+                    // 422: assignee has no write access; 403: token lacks permission
+                    if (error.status === 422 || error.status === 403) {
+                      core.warning(`Skipped issue ${repo.full_name}#${issue.number}: ${error.message}`);
+                    } else {
+                      throw error;
+                    }
+                  }
+                }
+              }
+            }
+
+            core.info(
+              `Done. Open PRs scanned: ${scannedPrs}, review requests sent: ${requestedCount}. ` +
+              `Open issues scanned: ${scannedIssues}, issues assigned: ${assignedIssueCount}.`
+            );
